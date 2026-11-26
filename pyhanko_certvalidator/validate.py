@@ -42,6 +42,7 @@ from .name_trees import (
     process_general_subtrees,
 )
 from .path import QualifiedPolicy, ValidationPath
+from .path_search import PathSearchState, pkix_params_token
 from .policy_decl import (
     AlgorithmUsagePolicy,
     PKIXValidationParams,
@@ -670,7 +671,9 @@ async def async_validate_ac(
             exceptions.append(e)
             continue
         try:
-            paths = await path_builder.async_build_paths(aa_candidate)
+            paths = await path_builder.async_build_paths(
+                aa_candidate, search_state=validation_context.path_search_state
+            )
         except PathBuildingError as e:
             exceptions.append(e)
             continue
@@ -742,6 +745,13 @@ async def async_validate_ac(
         aa_path=aa_path,
         approved_attributes=ok_attrs,
     )
+
+
+# Sentinel outcomes for a certificate signature verification, used to cache
+# and replay the result of the underlying crypto operation.
+SIGNATURE_CHECK_OK = None
+SIGNATURE_FAILURE_INVALID = 'invalid_signature'
+SIGNATURE_FAILURE_PSS_PARAMS = 'pss_parameter_mismatch'
 
 
 @dataclass
@@ -954,6 +964,7 @@ class _PathValidationState:
         algorithm_policy: AlgorithmUsagePolicy,
         proc_state: ValProcState,
         moment: datetime.datetime,
+        search_state: Optional['PathSearchState'] = None,
     ):
         sd_algo: algos.SignedDigestAlgorithm = cert['signature_algorithm']
         sd_algo_name = sd_algo['algorithm'].native
@@ -974,6 +985,58 @@ class _PathValidationState:
                 banned_since=sig_algo_allowed.not_allowed_after,
             )
 
+        self._verify_signature(
+            cert, sd_algo, proc_state, search_state=search_state
+        )
+
+    def _verify_signature(
+        self,
+        cert: x509.Certificate,
+        sd_algo: algos.SignedDigestAlgorithm,
+        proc_state: ValProcState,
+        *,
+        search_state: Optional['PathSearchState'],
+    ) -> None:
+        """
+        Perform (or reuse) the cryptographic signature verification of ``cert``
+        against the current working public key.
+
+        When a bounded search is active, results are cached so that the same
+        verification is never executed twice, and the number of actual crypto
+        operations is charged against the search budget. The cache is keyed by
+        data that fully determines the outcome: the signature, the signed data,
+        the signature algorithm and the issuer key. Consequently, a cached
+        failure is a cryptographic fact about the (certificate, issuer key)
+        pair and never carries over constraints from an unrelated path.
+        """
+
+        if search_state is None:
+            # Unbounded mode: historical behaviour, no caching or accounting.
+            outcome = self._do_signature_check(cert, sd_algo)
+            self._raise_for_outcome(outcome, proc_state)
+            return
+
+        cache_key = (
+            cert['signature_value'].native,
+            cert['tbs_certificate'].dump(),
+            sd_algo.dump(),
+            self.working_public_key.dump(),
+        )
+        hit, outcome = search_state.lookup_signature_check(cache_key)
+        if not hit:
+            search_state.consume_signature_check()
+            outcome = self._do_signature_check(cert, sd_algo)
+            search_state.record_signature_check(cache_key, outcome)
+            if outcome is not None:
+                # The cert's signature cannot be verified under this issuer
+                # key, no matter the rest of the path; prune that edge for the
+                # remainder of the search.
+                search_state.mark_edge_failed(
+                    cert.issuer_serial, self.working_public_key.dump()
+                )
+        self._raise_for_outcome(outcome, proc_state)
+
+    def _do_signature_check(self, cert, sd_algo):
         try:
             validate_sig(
                 signature=cert['signature_value'].native,
@@ -983,12 +1046,21 @@ class _PathValidationState:
                 parameters=cert['signature_algorithm']['parameters'],
             )
         except PSSParameterMismatch:
+            return SIGNATURE_FAILURE_PSS_PARAMS
+        except InvalidSignature:
+            return SIGNATURE_FAILURE_INVALID
+        return None
+
+    def _raise_for_outcome(self, outcome, proc_state: ValProcState) -> None:
+        if outcome is None:
+            return
+        if outcome == SIGNATURE_FAILURE_PSS_PARAMS:
             raise PathValidationError.from_state(
                 f"The signature parameters for {proc_state.describe_cert()} do "
                 f"not match the constraints on the public key.",
                 proc_state,
             )
-        except InvalidSignature:
+        else:
             raise PathValidationError.from_state(
                 f"The path could not be validated because the signature of "
                 f"{proc_state.describe_cert()} could not be verified",
@@ -1055,6 +1127,48 @@ async def intl_validate_path(
         asn1crypto.x509.Certificate
     """
 
+    search_state = validation_context.path_search_state
+
+    # When a bounded search is active, a candidate path that fails must not
+    # leave behind any validation records that a subsequent candidate path
+    # could exploit. We snapshot the records that exist at entry and restore
+    # this snapshot if the path is rejected. (Records established by nested
+    # validations -- e.g. CRL issuer chains -- that belong to the *same*
+    # candidate path are kept, and are themselves rolled back by the enclosing
+    # failure if this path is rejected.)
+    if search_state is not None:
+        _record_snapshot = dict(search_state.validation_records)
+        _token_snapshot = search_state.current_params_token
+        search_state.current_params_token = pkix_params_token(parameters)
+    else:
+        _record_snapshot = None
+        _token_snapshot = None
+    try:
+        return await _intl_validate_path_impl(
+            validation_context,
+            path,
+            proc_state,
+            parameters,
+            search_state=search_state,
+        )
+    except Exception:
+        if search_state is not None and _record_snapshot is not None:
+            search_state.validation_records = _record_snapshot
+            search_state.current_params_token = _token_snapshot
+        raise
+    finally:
+        if search_state is not None and _token_snapshot is not None:
+            search_state.current_params_token = _token_snapshot
+
+
+async def _intl_validate_path_impl(
+    validation_context: ValidationContext,
+    path: ValidationPath,
+    proc_state: ValProcState,
+    parameters: Optional[PKIXValidationParams],
+    *,
+    search_state: Optional[PathSearchState],
+):
     moment = validation_context.moment
 
     # Inputs
@@ -1104,6 +1218,7 @@ async def intl_validate_path(
             validation_context.algorithm_policy,
             proc_state,
             validation_context.best_signature_time,
+            search_state=search_state,
         )
 
         # Step 2 a 2

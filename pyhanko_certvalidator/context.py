@@ -1,9 +1,10 @@
 import asyncio
 import binascii
 import warnings
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Dict, Iterable, List, Optional, Set, Union
+from typing import AsyncIterator, Dict, Iterable, List, Optional, Set, Union
 
 from asn1crypto import crl, ocsp, x509
 from asn1crypto.util import timezone
@@ -14,6 +15,7 @@ from .fetchers.requests_fetchers import RequestsFetcherBackend
 from .ltv.poe import POEManager
 from .ltv.types import ValidationTimingInfo, ValidationTimingParams
 from .path import ValidationPath
+from .path_search import PathSearchBudget, PathSearchState
 from .policy_decl import (
     AlgorithmUsagePolicy,
     CertRevTrustPolicy,
@@ -91,6 +93,7 @@ class ValidationContext:
         trust_manager: Optional[TrustManager] = None,
         algorithm_usage_policy: Optional[AlgorithmUsagePolicy] = None,
         fetchers: Optional[Fetchers] = None,
+        path_search_budget: Optional[PathSearchBudget] = None,
     ):
         """
         :param trust_roots:
@@ -187,6 +190,14 @@ class ValidationContext:
             Internal API, to be elaborated.
         :param algorithm_usage_policy:
             Internal API, to be elaborated.
+        :param path_search_budget:
+            Optional :class:`.PathSearchBudget` that caps the amount of work a
+            single path search started through
+            :class:`pyhanko_certvalidator.CertificateValidator` may do. If
+            omitted, path searches are unbounded (the historical behaviour).
+            When a budget is set, running out of it raises
+            :class:`.PathSearchLimitError` instead of reporting the
+            certificate as valid or invalid.
         """
 
         if revinfo_policy is None:
@@ -318,6 +329,68 @@ class ValidationContext:
         )
 
         self._acceptable_ac_targets = acceptable_ac_targets
+
+        self._path_search_budget = path_search_budget
+        if path_search_budget is not None and not isinstance(
+            path_search_budget, PathSearchBudget
+        ):
+            raise TypeError(
+                "path_search_budget must be a PathSearchBudget instance or None"
+            )
+        self._active_path_search: Optional[PathSearchState] = None
+        self._last_path_search: Optional[PathSearchState] = None
+
+    @property
+    def path_search_budget(self) -> Optional[PathSearchBudget]:
+        """
+        The :class:`.PathSearchBudget` configured for this context, or ``None``
+        if searches are unbounded.
+        """
+        return self._path_search_budget
+
+    @property
+    def path_search_state(self) -> Optional[PathSearchState]:
+        """
+        The ledger for the bounded path search that is currently in progress on
+        this context, if any.
+
+        This is ``None`` when no budget is configured, and also outside the
+        dynamic extent of a bounded
+        :meth:`.CertificateValidator.async_validate_path` call.
+        """
+        return self._active_path_search
+
+    @property
+    def last_path_search_state(self) -> Optional[PathSearchState]:
+        """
+        The ledger for the most recently completed bounded path search on this
+        context, if any. This is mostly useful for introspection and testing:
+        it exposes the actual number of issuer steps and signature checks that
+        were consumed.
+        """
+        return self._last_path_search
+
+    @property
+    def is_bounded_path_search_active(self) -> bool:
+        return self._active_path_search is not None
+
+    @asynccontextmanager
+    async def _path_search_scope(
+        self,
+    ) -> AsyncIterator[Optional[PathSearchState]]:
+        state = self._active_path_search
+        if state is None and self._path_search_budget is not None:
+            state = PathSearchState(self._path_search_budget)
+            self._active_path_search = state
+            try:
+                yield state
+            finally:
+                self._active_path_search = None
+                self._last_path_search = state
+        else:
+            # Either unbounded, or a nested call that shares the enclosing
+            # search's ledger (and therefore its budget).
+            yield state
 
     @property
     def revinfo_manager(self) -> RevinfoManager:
@@ -471,7 +544,11 @@ class ValidationContext:
             A pyhanko_certvalidator.path.ValidationPath object
         """
 
-        self._validate_map[cert.signature] = path
+        state = self._active_path_search
+        if state is not None:
+            state.set_validation_record(cert, path)
+        else:
+            self._validate_map[cert.signature] = path
 
     def check_validation(self, cert):
         """
@@ -485,6 +562,15 @@ class ValidationContext:
             None if not validated, or a pyhanko_certvalidator.path.ValidationPath
             object of the validation path
         """
+
+        state = self._active_path_search
+        if state is not None:
+            # Within a bounded search, only reuse results established in the
+            # current candidate-path attempt, under the current PKIX parameter
+            # set. Successful validations from an earlier (unrelated) search,
+            # possibly performed under different PKIX parameters, must not be
+            # treated as a free pass here.
+            return state.get_validation_record(cert)
 
         if (
             self.path_builder.trust_manager.is_root(cert)
@@ -504,7 +590,10 @@ class ValidationContext:
             An ans1crypto.x509.Certificate object
         """
 
-        if cert.signature in self._validate_map:
+        state = self._active_path_search
+        if state is not None:
+            state.drop_validation_record(cert)
+        elif cert.signature in self._validate_map:
             del self._validate_map[cert.signature]
 
     @property

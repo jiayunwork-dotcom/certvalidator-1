@@ -1,6 +1,29 @@
 # changelog
 
 
+## Unreleased
+
+- Added bounded, offline certification path search. A
+  `PathSearchBudget(max_issuer_steps=..., max_signature_checks=...)` can be
+  passed to `ValidationContext` via the new `path_search_budget` option.
+  When set, a single `CertificateValidator.async_validate_path` call may not
+  examine more than `max_issuer_steps` candidate issuer relationships, nor
+  perform more than `max_signature_checks` actual certificate signature
+  verifications. Reusing an earlier verification result does not count against
+  the signature-check budget.
+- When the search space has not been exhausted but the budget has run out, a
+  new `PathSearchLimitError` is raised. This is an *inconclusive* outcome: it
+  is deliberately not a `ValidationError`, so callers will not mistake it for
+  an invalid certificate.
+- Bounded searches isolate per-candidate-path state: validation records
+  established while evaluating a failing candidate path are rolled back, and
+  validation results are keyed by PKIX validation parameters, so an earlier
+  success (or a failure on a different branch) cannot leak into a later
+  candidate path. Signature-verification failures are cached and pruned as
+  failed edges, since they are cryptographic facts about a
+  (certificate, issuer key) pair.
+- Calls without a configured budget behave exactly as before.
+
 ## 0.26.8
 
 - Fixed bug where an HTTP(S) CRL URI appearing next to

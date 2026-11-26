@@ -1,13 +1,19 @@
 import asyncio
 import warnings
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional
 
 from asn1crypto import x509
 
 from ._types import type_name
 from .context import ValidationContext
-from .errors import InvalidCertificateError, PathBuildingError, ValidationError
+from .errors import (
+    InvalidCertificateError,
+    PathBuildingError,
+    PathSearchLimitError,
+    ValidationError,
+)
 from .path import ValidationPath
+from .path_search import PathSearchBudget
 from .policy_decl import PKIXValidationParams
 from .util import CancelableAsyncIterator
 from .validate import async_validate_path, validate_tls_hostname, validate_usage
@@ -19,8 +25,31 @@ __all__ = [
     'CertificateValidator',
     'ValidationContext',
     'PKIXValidationParams',
+    'PathSearchBudget',
+    'PathSearchLimitError',
     'find_valid_path',
 ]
+
+
+def _final_failure(exceptions: List[Exception]) -> Exception:
+    """
+    Pick the most informative exception to surface once every candidate path
+    has failed. This mirrors the historical selection logic in
+    :func:`.find_valid_path`.
+    """
+
+    if len(exceptions) == 1:
+        return exceptions[0]
+
+    non_signature_exception = None
+    for exception in exceptions:
+        if 'signature' not in str(exception):
+            non_signature_exception = exception
+
+    if non_signature_exception:
+        return non_signature_exception
+
+    return exceptions[0]
 
 
 async def find_valid_path(
@@ -49,18 +78,16 @@ async def find_valid_path(
     finally:
         await paths.cancel()
 
-    if len(exceptions) == 1:
-        raise exceptions[0]
-
-    non_signature_exception = None
-    for exception in exceptions:
-        if 'signature' not in str(exception):
-            non_signature_exception = exception
-
-    if non_signature_exception:
-        raise non_signature_exception
-
-    raise exceptions[0]
+    if not exceptions:
+        # No candidate path was emitted, and ``paths`` did not raise a
+        # PathBuildingError either. This can legitimately happen for a
+        # bounded search that was pruned; surface a path-building failure
+        # rather than masking it as validation success.
+        raise PathBuildingError(
+            f"Unable to build a validation path for the certificate "
+            f'"{certificate.subject.human_friendly}"'
+        )
+    raise _final_failure(exceptions)
 
 
 class CertificateValidator:
@@ -121,10 +148,17 @@ class CertificateValidator:
         Builds possible certificate paths and validates them until a valid one
         is found, or all fail.
 
+        If the :class:`ValidationContext` was created with a
+        :class:`PathSearchBudget`, the entire build-and-validate search is
+        bounded by that budget. In that case, running out of budget raises
+        :class:`PathSearchLimitError` instead of returning a result -- this
+        signals an inconclusive outcome, not an invalid certificate.
+
         :raises:
             pyhanko_certvalidator.errors.PathBuildingError - when an error occurs building the path
             pyhanko_certvalidator.errors.PathValidationError - when an error occurs validating the path
             pyhanko_certvalidator.errors.RevokedError - when the certificate or another certificate in its path has been revoked
+            pyhanko_certvalidator.errors.PathSearchLimitError - when the path search budget is exhausted
         """
 
         if self._path is not None:
@@ -132,13 +166,20 @@ class CertificateValidator:
 
         certificate = self._certificate
 
-        paths = self._context.path_builder.async_build_paths_lazy(certificate)
-        self._path = candidate_path = await find_valid_path(
-            certificate,
-            paths,
-            validation_context=self._context,
-            pkix_validation_params=self._params,
-        )
+        # A bounded search gets a fresh ledger per call. If a bounded search is
+        # already in progress on this context (e.g. this method is called from
+        # within a nested revocation check), we join the enclosing ledger and
+        # therefore share its budget.
+        async with self._context._path_search_scope() as search_state:
+            paths = self._context.path_builder.async_build_paths_lazy(
+                certificate, search_state=search_state
+            )
+            self._path = candidate_path = await find_valid_path(
+                certificate,
+                paths,
+                validation_context=self._context,
+                pkix_validation_params=self._params,
+            )
         return candidate_path
 
     def validate_usage(

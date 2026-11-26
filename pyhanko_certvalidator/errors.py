@@ -13,6 +13,70 @@ class PathError(Exception):
     pass
 
 
+PATH_SEARCH_ISSUER_STEPS = 'issuer_steps'
+"""Resource name used in :class:`.PathSearchLimitError` for issuer steps."""
+
+PATH_SEARCH_SIGNATURE_CHECKS = 'signature_checks'
+"""Resource name used in :class:`.PathSearchLimitError` for signature checks."""
+
+
+class PathSearchLimitError(PathError):
+    """
+    Raised when a bounded path search runs out of budget before all candidate
+    issuer relationships could be examined, or before all candidate paths could
+    be fully validated.
+
+    This is deliberately *not* a :class:`.ValidationError`: an inconclusive
+    search neither establishes that the certificate is valid, nor that it is
+    invalid. Callers that need a definitive answer should retry with a larger
+    :class:`.PathSearchBudget`.
+    """
+
+    def __init__(
+        self,
+        *,
+        exhausted: str,
+        issuer_steps: int,
+        max_issuer_steps: int,
+        signature_checks: int,
+        max_signature_checks: int,
+    ):
+        self.exhausted = exhausted
+        """Which budget was exhausted: ``'issuer_steps'`` or
+        ``'signature_checks'``."""
+
+        self.issuer_steps = issuer_steps
+        """Number of candidate issuer relationships examined."""
+
+        self.max_issuer_steps = max_issuer_steps
+        """Configured limit on candidate issuer relationships."""
+
+        self.signature_checks = signature_checks
+        """Number of certificate signature verifications performed."""
+
+        self.max_signature_checks = max_signature_checks
+        """Configured limit on certificate signature verifications."""
+
+        if exhausted == PATH_SEARCH_ISSUER_STEPS:
+            exhausted_label = "candidate issuer relationships"
+        elif exhausted == PATH_SEARCH_SIGNATURE_CHECKS:
+            exhausted_label = "certificate signature checks"
+        else:  # pragma: nocover
+            exhausted_label = exhausted
+
+        super().__init__(
+            "The path search budget was exhausted before all candidate paths "
+            f"could be evaluated; the limiting resource was "
+            f"{exhausted_label} ({exhausted}). "
+            f"Candidate issuer relationships examined: {issuer_steps} of "
+            f"{max_issuer_steps}. "
+            f"Certificate signature checks performed: {signature_checks} of "
+            f"{max_signature_checks}. "
+            "Other candidate paths were not ruled out, so the certificate is "
+            "neither known to be valid nor known to be invalid."
+        )
+
+
 class PathBuildingError(PathError):
     pass
 

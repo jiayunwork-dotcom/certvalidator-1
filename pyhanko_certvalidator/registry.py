@@ -3,7 +3,14 @@
 import abc
 import asyncio
 from collections import defaultdict
-from typing import AsyncGenerator, Iterable, Iterator, List, Optional, Union
+from typing import (
+    AsyncGenerator,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Union,
+)
 
 from asn1crypto import x509
 from oscrypto import trust_list
@@ -12,6 +19,7 @@ from .authority import CertTrustAnchor, TrustAnchor
 from .errors import PathBuildingError
 from .fetchers import CertificateFetcher
 from .path import ValidationPath
+from .path_search import PathSearchState
 from .util import CancelableAsyncIterator, ConsList
 
 
@@ -397,7 +405,9 @@ class PathBuilder:
         self.trust_manager = trust_manager
         self.registry = registry
 
-    def build_paths(self, end_entity_cert):
+    def build_paths(
+        self, end_entity_cert, *, search_state: Optional[PathSearchState] = None
+    ):
         """
         Builds a list of ValidationPath objects from a certificate in the
         operating system trust store to the end-entity certificate
@@ -411,14 +421,27 @@ class PathBuilder:
             A byte string of a DER or PEM-encoded X.509 certificate, or an
             instance of asn1crypto.x509.Certificate
 
+        :param search_state:
+            Optional :class:`.PathSearchState` used to bound and prune the
+            search. If ``None``, the search is unbounded.
+
         :return:
             A list of pyhanko_certvalidator.path.ValidationPath objects that
             represent the possible paths from the end-entity certificate to one
             of the CA certs.
         """
-        return asyncio.run(self.async_build_paths(end_entity_cert))
+        return asyncio.run(
+            self.async_build_paths(
+                end_entity_cert, search_state=search_state
+            )
+        )
 
-    async def async_build_paths(self, end_entity_cert: x509.Certificate):
+    async def async_build_paths(
+        self,
+        end_entity_cert: x509.Certificate,
+        *,
+        search_state: Optional[PathSearchState] = None,
+    ):
         """
         Builds a list of ValidationPath objects from a certificate in the
         operating system trust store to the end-entity certificate, returning
@@ -428,6 +451,10 @@ class PathBuilder:
             A byte string of a DER or PEM-encoded X.509 certificate, or an
             instance of asn1crypto.x509.Certificate
 
+        :param search_state:
+            Optional :class:`.PathSearchState` used to bound and prune the
+            search. If ``None``, the search is unbounded.
+
         :return:
             A list of pyhanko_certvalidator.path.ValidationPath objects that
             represent the possible paths from the end-entity certificate to one
@@ -435,13 +462,18 @@ class PathBuilder:
         """
 
         paths: List[ValidationPath] = []
-        async for result in self.async_build_paths_lazy(end_entity_cert):
+        async for result in self.async_build_paths_lazy(
+            end_entity_cert, search_state=search_state
+        ):
             paths.append(result)
 
         return paths
 
     def async_build_paths_lazy(
-        self, end_entity_cert: x509.Certificate
+        self,
+        end_entity_cert: x509.Certificate,
+        *,
+        search_state: Optional[PathSearchState] = None,
     ) -> CancelableAsyncIterator[ValidationPath]:
         """
         Builds a list of ValidationPath objects from a certificate in the
@@ -451,6 +483,10 @@ class PathBuilder:
         :param end_entity_cert:
             A byte string of a DER or PEM-encoded X.509 certificate, or an
             instance of asn1crypto.x509.Certificate
+
+        :param search_state:
+            Optional :class:`.PathSearchState` used to bound and prune the
+            search. If ``None``, the search is unbounded.
 
         :return:
             An asynchronous iterator that yields
@@ -465,8 +501,26 @@ class PathBuilder:
             path=ConsList.sing(end_entity_cert),
             certs_seen=ConsList.sing(end_entity_cert.issuer_serial),
             failed_paths=[],
+            search_state=search_state,
         )
-        return LazyPathIterator(walker, end_entity_cert)
+        return LazyPathIterator(walker, end_entity_cert, search_state)
+
+
+def _issuer_key_id(issuer: Union[TrustAnchor, x509.Certificate]) -> bytes:
+    """
+    Identify the key of a potential issuer, for the purpose of pruning edges
+    whose signature check is known to have failed.
+
+    Using the key (rather than the certificate) as the identity is safe for
+    signature failures: a given child certificate's signature either verifies
+    under a particular key or it doesn't, irrespective of which certificate
+    happens to carry that key.
+    """
+
+    if isinstance(issuer, TrustAnchor):
+        return issuer.authority.public_key.dump()
+    else:
+        return issuer.public_key.dump()
 
 
 class _IssuerFetcher:
@@ -475,10 +529,12 @@ class _IssuerFetcher:
         path_builder: 'PathBuilder',
         cert: x509.Certificate,
         certs_seen: ConsList[bytes],
+        search_state: Optional[PathSearchState] = None,
     ):
         self.cert = cert
         self.path_builder = path_builder
         self.certs_seen = certs_seen
+        self.search_state = search_state
         local_issuers = self.path_builder.registry.find_potential_issuers(
             cert, self.path_builder.trust_manager
         )
@@ -494,6 +550,21 @@ class _IssuerFetcher:
     def issuers_found(self):
         return self.local_issuers_found + self.fetched_issuers_found
 
+    def _edge_already_failed(
+        self, issuer: Union[TrustAnchor, x509.Certificate]
+    ) -> bool:
+        state = self.search_state
+        if state is None:
+            return False
+        return state.edge_failed(
+            self.cert.issuer_serial, _issuer_key_id(issuer)
+        )
+
+    def _account_issuer_step(self):
+        state = self.search_state
+        if state is not None:
+            state.consume_issuer_step()
+
     def __aiter__(self):
         return self
 
@@ -506,6 +577,11 @@ class _IssuerFetcher:
                 cert_id = issuer.issuer_serial
                 if cert_id in self.certs_seen:  # no duplicates
                     continue
+            if self._edge_already_failed(issuer):
+                # This issuer is known not to have issued our certificate;
+                # don't waste budget on it again.
+                continue
+            self._account_issuer_step()
             self.local_issuers_found += 1
             return issuer
         raise StopIteration
@@ -533,6 +609,9 @@ class _IssuerFetcher:
                 cert_id = issuer.issuer_serial
                 if cert_id in self.certs_seen:
                     continue
+                if self._edge_already_failed(issuer):
+                    continue
+                self._account_issuer_step()
                 self.fetched_issuers_found += 1
                 return issuer
             self._fetching_done = True
@@ -552,13 +631,17 @@ class _PathWalker:
         path: ConsList[x509.Certificate],
         certs_seen: ConsList[bytes],
         failed_paths: List[ConsList[x509.Certificate]],
+        search_state: Optional[PathSearchState] = None,
     ):
         self.path = path
         self.path_builder = path_builder
         self.certs_seen = certs_seen
+        self.search_state = search_state
         cert = path.head
         assert isinstance(cert, x509.Certificate)
-        self._issuer_fetcher = _IssuerFetcher(path_builder, cert, certs_seen)
+        self._issuer_fetcher = _IssuerFetcher(
+            path_builder, cert, certs_seen, search_state=search_state
+        )
         self.failed_paths = failed_paths
         self._next_level: Optional[_PathWalker] = None
 
@@ -598,6 +681,7 @@ class _PathWalker:
                         self.path.cons(next_issuer),
                         self.certs_seen.cons(next_issuer.issuer_serial),
                         self.failed_paths,
+                        search_state=self.search_state,
                     )
             # check if next_level has any paths left, if not we clear it
             # and loop around to look at the next issuer
@@ -611,11 +695,17 @@ class _PathWalker:
 class LazyPathIterator(CancelableAsyncIterator[ValidationPath]):
     _as_root: Optional[ValidationPath] = None
 
-    def __init__(self, walker: _PathWalker, cert: x509.Certificate):
+    def __init__(
+        self,
+        walker: _PathWalker,
+        cert: x509.Certificate,
+        search_state: Optional[PathSearchState] = None,
+    ):
         # special case for root certs
         if walker.path_builder.trust_manager.is_root(cert):
             self._as_root = ValidationPath(CertTrustAnchor(cert), [], None)
         self._walker: Optional[_PathWalker] = walker
+        self._search_state = search_state
         self.emitted_count = 0
         self._name = cert.subject.human_friendly
 
