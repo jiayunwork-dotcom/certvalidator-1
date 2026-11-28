@@ -28,14 +28,21 @@ class RequestsCRLFetcher(CRLFetcher, RequestsFetcherMixin):
         use_deltas=True,
     ):
         iss_serial = issuer_serial(cert)
+        self._fetch_manager.ensure_open()
         try:
             return self._by_cert[iss_serial]
         except KeyError:
             pass
 
+        # Downloads are coordinated per URL by the shared task manager inside
+        # ``_fetch_single``.  Concurrent fetches for the same certificate
+        # therefore share the individual downloads, and cancelling one caller
+        # leaves the others (and the underlying jobs) untouched.
         results = []
         async for fetched_crl in self._fetch(cert, use_deltas=use_deltas):
             results.append(fetched_crl)
+        # Only reached if this caller ran to completion; a cancelled caller
+        # never publishes a partial aggregate.
         self._by_cert[iss_serial] = results
         return results
 

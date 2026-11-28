@@ -6,7 +6,15 @@ and OCSP responses.
 import asyncio
 import logging
 import os
-from typing import Awaitable, Callable, Dict, Iterable, Optional, TypeVar, Union
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Optional,
+    TypeVar,
+    Union,
+)
 
 from asn1crypto import algos, cms, core, ocsp, pem, x509
 from asn1crypto.x509 import DistributionPoint
@@ -19,7 +27,7 @@ __all__ = [
     'unpack_cert_content',
     'format_ocsp_request',
     'process_ocsp_response_data',
-    'queue_fetch_task',
+    'FetchTaskManager',
     'crl_job_results_as_completed',
     'ocsp_job_get_earliest',
     'complete_certificate_fetch_jobs',
@@ -219,53 +227,249 @@ T = TypeVar('T')
 R = TypeVar('R')
 
 
-async def queue_fetch_task(
-    results: Dict[T, Union[R, Exception]],
-    running_jobs: Dict[T, asyncio.Event],
-    tag: T,
-    async_fun: Callable[[], Awaitable[R]],
-) -> Union[R, Exception]:
-    # use an asyncio events to make sure that we don't attempt to re-fetch
-    # the same tag while the job is running
-    # Note: this uses asyncio locking, so we only transfer control
-    # on 'await'.
-    # We use events instead of locks because we don't care about fairness,
-    # and events are easier to reason about.
-    try:
-        result = results[tag]
-        logger.debug(
-            f"Result for fetch job with tag {repr(tag)} was available in cache."
-        )
-        return _return_or_raise(result)
-    except KeyError:
-        pass
-    try:
-        wait_event: asyncio.Event = running_jobs[tag]
-        logger.debug(f"Waiting for fetch job with tag {repr(tag)} to return...")
-        # there's a fetch job running, wait for it to finish and then
-        # return the result
-        await wait_event.wait()
-        logger.debug(
-            f"Received completion signal for job with tag {repr(tag)}."
-        )
-        return _return_or_raise(results[tag])
-    except KeyError:
-        logger.debug(f"Starting new fetch job with tag {repr(tag)}...")
-        # no fetch job running, run the task and store the result
-        running_jobs[tag] = wait_event = asyncio.Event()
-        try:
-            result = await async_fun()
-        except Exception as e:
-            logger.debug(
-                f"New fetch job with tag {repr(tag)} threw an exception: {e}"
+class _FetchJob:
+    """
+    Internal bookkeeping for a single in-flight shared fetch operation.
+
+    A job is created by the first caller that wants to fetch a given tag, and
+    is owned by the :class:`FetchTaskManager`, *not* by that caller.  This is
+    essential: the actual fetch runs in a separate task, so cancelling one
+    waiter cannot cancel work that other waiters are still interested in.
+    """
+
+    __slots__ = (
+        'tag',
+        'task',
+        'event',
+        'waiters',
+        'active',
+        'finished',
+        'result',
+        'error',
+    )
+
+    def __init__(self, tag):
+        self.tag = tag
+        self.task: Optional[asyncio.Task] = None
+        self.event = asyncio.Event()
+        # Number of callers currently waiting for this job.  The job is
+        # abandoned as soon as this drops to zero before completion.
+        self.waiters = 0
+        self.active = True
+        # True iff the fetch coroutine ran to completion (successfully or with
+        # a regular exception).  Cancelled/abandoned jobs stay False.
+        self.finished = False
+        self.result: Any = None
+        # Set only when the job is terminated by a manager close.
+        self.error: Optional[BaseException] = None
+
+
+class FetchTaskManager:
+    """
+    Coordinates shared fetch jobs and the result cache for a fetcher.
+
+    Each fetcher instance owns one manager.  The manager enforces the
+    following lifecycle invariants:
+
+    * The actual fetcher coroutine is run in its own :class:`asyncio.Task`.
+      Callers only subscribe to that task, so cancelling one caller does not
+      cancel the underlying I/O while other callers are still waiting.
+    * A caller that arrives after another caller was cancelled can join the
+      still-running job, as long as at least one waiter remains.
+    * When the last waiter disappears before the job finished, the job is
+      abandoned: its task is cancelled and its bookkeeping is removed.  A
+      later call for the same tag starts a fresh fetch.
+    * Results (including ordinary fetch exceptions) are cached only when the
+      job completes normally.  Cancellation and abandonment never publish
+      anything to the cache, so cancelled work can't show up in cache
+      enumeration, and a late result from an abandoned job can never overwrite
+      the result of a newer job for the same tag.
+    * After :meth:`aclose`, all jobs are terminated, all waiters are released
+      with :class:`RuntimeError`, and any new fetch raises
+      :class:`RuntimeError` as well.
+    """
+
+    def __init__(self):
+        self._results: Dict[Any, Any] = {}
+        self._jobs: Dict[Any, _FetchJob] = {}
+        # All producer tasks ever started by this manager.  Normally a task is
+        # dropped once it is done; the set lets ``aclose`` also wait for
+        # abandoned tasks that are still unwinding.
+        self._all_tasks: set = set()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def ensure_open(self):
+        if self._closed:
+            raise RuntimeError(
+                "This fetcher has been closed; no further requests can be "
+                "issued."
             )
-            result = e
-        results[tag] = result
-        logger.debug(f"New fetch job with tag {repr(tag)} returned.")
-        # deregister event, notify waiters
-        del running_jobs[tag]
-        wait_event.set()
-        return _return_or_raise(result)
+
+    # -- cache accessors ---------------------------------------------------
+
+    def get_results(self):
+        # Note: a flat list rather than a set, since some fetched results
+        # (e.g. the list of certificates returned for one URL) are not
+        # hashable.
+        return [
+            v for v in self._results.values() if not isinstance(v, Exception)
+        ]
+
+    def get_result_for_tag(self, tag):
+        result = self._results[tag]
+        if isinstance(result, Exception):
+            raise KeyError
+        return result
+
+    def iter_results(self):
+        for k, v in self._results.items():
+            if not isinstance(v, Exception):
+                yield k, v
+
+    # -- task lifecycle ----------------------------------------------------
+
+    async def fetch(
+        self,
+        tag: T,
+        async_fun: Callable[[], Awaitable[R]],
+    ) -> R:
+        self.ensure_open()
+
+        try:
+            logger.debug(
+                f"Result for fetch job with tag {repr(tag)} was available "
+                f"in cache."
+            )
+            return _return_or_raise(self._results[tag])
+        except KeyError:
+            pass
+
+        job = self._jobs.get(tag)
+        if job is None:
+            logger.debug(f"Starting new fetch job with tag {repr(tag)}...")
+            job = _FetchJob(tag)
+            self._jobs[tag] = job
+            job.task = asyncio.ensure_future(self._run_job(job, async_fun))
+            self._all_tasks.add(job.task)
+            job.task.add_done_callback(self._all_tasks.discard)
+        else:
+            logger.debug(
+                f"Waiting for fetch job with tag {repr(tag)} to return..."
+            )
+
+        job.waiters += 1
+        try:
+            await job.event.wait()
+        finally:
+            job.waiters -= 1
+            if job.waiters == 0 and not job.finished:
+                # Nobody is interested in this job anymore.  Cancel it and
+                # forget about it so that the next call gets a fresh fetch.
+                self._discard_job(job)
+
+        # A job that was terminated by ``aclose`` reports that explicitly.
+        # Note that a job that had already completed before the close is
+        # reported normally: there was nothing pending to terminate.
+        if job.error is not None:
+            raise job.error
+        if not job.finished:
+            # The job was cancelled while this waiter was still subscribed
+            # (or the producer died unexpectedly).  Cancellation is never a
+            # result and never enters the cache.
+            raise RuntimeError(
+                f"Fetch job with tag {repr(tag)} was cancelled."
+            )
+        return _return_or_raise(job.result)
+
+    async def _run_job(
+        self,
+        job: _FetchJob,
+        async_fun: Callable[[], Awaitable[R]],
+    ):
+        try:
+            try:
+                result = await async_fun()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(
+                    f"Fetch job with tag {repr(job.tag)} threw an "
+                    f"exception: {e}"
+                )
+                result = e
+            job.result = result
+            job.finished = True
+            # Only publish if this job is still the owner of the tag.  A job
+            # that was abandoned (all waiters gone) or superseded must not
+            # write to the cache: in particular, a requests worker thread
+            # that finishes after cancellation must not clobber the result of
+            # a newer fetch for the same tag.
+            if job.active and self._jobs.get(job.tag) is job:
+                self._results[job.tag] = result
+                logger.debug(
+                    f"New fetch job with tag {repr(job.tag)} returned."
+                )
+        except asyncio.CancelledError:
+            # Cancellation is not a fetch failure and must never be cached.
+            logger.debug(f"Fetch job with tag {repr(job.tag)} was cancelled.")
+            raise
+        finally:
+            job.event.set()
+            if self._jobs.get(job.tag) is job:
+                if job.finished:
+                    # Completed jobs are no longer needed for coordination;
+                    # the result (if any) lives in the cache.
+                    del self._jobs[job.tag]
+                else:
+                    # Producer cancelled from the outside (or died with the
+                    # event loop).  Drop the bookkeeping so a later call can
+                    # start a fresh fetch; nothing was cached.
+                    job.active = False
+                    del self._jobs[job.tag]
+
+    def _discard_job(self, job: _FetchJob):
+        job.active = False
+        if self._jobs.get(job.tag) is job:
+            del self._jobs[job.tag]
+        # No result can have been published for an unfinished job; dropping
+        # the job from ``_jobs`` is enough to prevent late publication.
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
+
+    async def aclose(self):
+        """
+        Terminate all pending jobs, release all waiters with a
+        :class:`RuntimeError`, and prevent any new fetch from being started.
+
+        This method is idempotent.
+        """
+        self._closed = True
+        jobs = list(self._jobs.values())
+        self._jobs.clear()
+
+        close_error = RuntimeError(
+            "This fetcher has been closed; pending fetches were cancelled."
+        )
+        for job in jobs:
+            job.active = False
+            if job.error is None:
+                job.error = close_error
+            if not job.event.is_set():
+                job.event.set()
+            if job.task is not None and not job.task.done():
+                job.task.cancel()
+
+        # Wait for the producers (and, transitively, their child fetch tasks)
+        # to unwind.  We deliberately do not re-cancel abandoned tasks: an
+        # abandoned requests job may already be processing a cancellation,
+        # and re-cancelling could interrupt its cleanup.
+        pending = [t for t in self._all_tasks if not t.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _return_or_raise(result):
@@ -274,18 +478,37 @@ def _return_or_raise(result):
     return result
 
 
+async def _cancel_tasks(tasks):
+    tasks = list(tasks)
+    for t in tasks:
+        if not t.done():
+            t.cancel()
+    if tasks:
+        # Gathering *all* tasks (not just the pending ones) also marks any
+        # exceptions on already-finished tasks as retrieved, so abandoned
+        # fetch jobs can't produce "exception was never retrieved" noise.
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def crl_job_results_as_completed(jobs):
+    tasks = [asyncio.ensure_future(coro) for coro in jobs]
     last_e = None
     at_least_one_success = False
-    for crl_job in asyncio.as_completed(list(jobs)):
-        try:
-            fetched_crl = await crl_job
-            yield fetched_crl
-        except errors.CRLFetchError as e:
-            last_e = e
+    try:
+        for crl_job in asyncio.as_completed(tasks):
+            try:
+                fetched_crl = await crl_job
+                at_least_one_success = True
+                yield fetched_crl
+            except errors.CRLFetchError as e:
+                last_e = e
 
-    if last_e is not None and not at_least_one_success:
-        raise last_e
+        if last_e is not None and not at_least_one_success:
+            raise last_e
+    finally:
+        # If the consumer is cancelled (or breaks out early), make sure we
+        # don't leave orphaned fetch tasks behind.
+        await _cancel_tasks(tasks)
 
 
 async def cancel_all(pending_tasks):
@@ -298,23 +521,33 @@ async def cancel_all(pending_tasks):
 
 
 async def ocsp_job_get_earliest(jobs):
-    queue = [asyncio.create_task(coro) for coro in jobs]
-    ocsp_resp = last_e = None
-    while queue:
-        done, queue = await asyncio.wait(
-            queue, return_when=asyncio.FIRST_COMPLETED
-        )
-        for ocsp_job in done:
-            try:
-                ocsp_resp = await ocsp_job
-                break
-            except errors.OCSPFetchError as e:
-                last_e = e
-    if ocsp_resp is not None:
-        # cancel remaining fetch tasks
-        await cancel_all(queue)
-        return ocsp_resp
-    raise last_e or errors.OCSPFetchError("No OCSP results")
+    all_tasks = [asyncio.ensure_future(coro) for coro in jobs]
+    tasks = list(all_tasks)
+    last_e = None
+    try:
+        while tasks:
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            tasks = list(pending)
+            for ocsp_job in done:
+                try:
+                    ocsp_resp = ocsp_job.result()
+                except errors.OCSPFetchError as e:
+                    last_e = e
+                    continue
+                # Cancel the other in-flight attempts; the finally block
+                # retrieves/cleans them up.
+                return ocsp_resp
+        raise last_e or errors.OCSPFetchError("No OCSP results")
+    finally:
+        # Cancel remaining fetch tasks, both on success and on cancellation
+        # of the caller.  Gathering all tasks also marks already-finished
+        # ones as retrieved.
+        for t in all_tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*all_tasks, return_exceptions=True)
 
 
 def gather_aia_issuer_urls(
@@ -337,17 +570,23 @@ def gather_aia_issuer_urls(
 
 
 async def complete_certificate_fetch_jobs(fetch_jobs):
-    for fetch_job in asyncio.as_completed(fetch_jobs):
-        try:
-            certs_fetched = await fetch_job
-        except errors.CertificateFetchError as e:
-            logger.warning(
-                f'Error during certificate fetch job, skipping... '
-                f'(Error: {e})',
-            )
-            continue
-        for cert in certs_fetched:
-            yield cert
+    tasks = [asyncio.ensure_future(job) for job in fetch_jobs]
+    try:
+        for fetch_job in asyncio.as_completed(tasks):
+            try:
+                certs_fetched = await fetch_job
+            except errors.CertificateFetchError as e:
+                logger.warning(
+                    f'Error during certificate fetch job, skipping... '
+                    f'(Error: {e})',
+                )
+                continue
+            for cert in certs_fetched:
+                yield cert
+    finally:
+        # Cancel any jobs the consumer did not wait for, e.g. when the
+        # surrounding validation was cancelled.
+        await _cancel_tasks(tasks)
 
 
 def enumerate_delivery_point_urls(distribution_point: DistributionPoint):

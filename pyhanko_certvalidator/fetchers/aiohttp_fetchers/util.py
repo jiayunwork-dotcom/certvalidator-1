@@ -1,10 +1,9 @@
-import asyncio
-from typing import Any, Dict, Union
+from typing import Union
 
 import aiohttp
 
 from ..api import DEFAULT_USER_AGENT
-from ..common_utils import queue_fetch_task
+from ..common_utils import FetchTaskManager
 
 __all__ = ['LazySession', 'AIOHttpMixin']
 
@@ -26,6 +25,14 @@ class LazySession:
 
 
 class AIOHttpMixin:
+    """
+    Shared machinery for aiohttp-based fetchers.
+
+    The fetcher owns a :class:`FetchTaskManager` that runs shared fetches in
+    their own tasks, so cancelling one caller cannot cancel the network I/O
+    that other callers are still waiting on.
+    """
+
     def __init__(
         self,
         session: Union[aiohttp.ClientSession, LazySession],
@@ -35,8 +42,7 @@ class AIOHttpMixin:
         self._session = session
         self.user_agent = user_agent or DEFAULT_USER_AGENT
         self.per_request_timeout = per_request_timeout
-        self.__results: Dict[Any, Any] = {}
-        self.__result_events: Dict[Any, asyncio.Event] = {}
+        self._fetch_manager = FetchTaskManager()
         super().__init__()
 
     async def get_session(self) -> aiohttp.ClientSession:
@@ -47,21 +53,23 @@ class AIOHttpMixin:
             return session
 
     def get_results(self):
-        return {
-            v for v in self.__results.values() if not isinstance(v, Exception)
-        }
+        return self._fetch_manager.get_results()
 
     def get_results_for_tag(self, tag):
-        result = self.__results[tag]
-        if isinstance(result, Exception):
-            raise KeyError
+        return self._fetch_manager.get_result_for_tag(tag)
 
     def _iter_results(self):
-        for k, v in self.__results.items():
-            if not isinstance(v, Exception):
-                yield k, v
+        return self._fetch_manager.iter_results()
 
     async def _post_fetch_task(self, tag, async_fun):
-        return await queue_fetch_task(
-            self.__results, self.__result_events, tag, async_fun
-        )
+        return await self._fetch_manager.fetch(tag, async_fun)
+
+    async def aclose(self):
+        """
+        Terminate all pending fetches owned by this fetcher.
+
+        After this returns, the fetcher refuses to start new fetches and any
+        callers still waiting are released with a :class:`RuntimeError`.
+        Idempotent.
+        """
+        await self._fetch_manager.aclose()

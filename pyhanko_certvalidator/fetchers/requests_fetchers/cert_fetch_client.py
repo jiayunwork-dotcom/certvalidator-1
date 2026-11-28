@@ -85,7 +85,9 @@ class RequestsCertificateFetcher(CertificateFetcher, RequestsFetcherMixin):
         return complete_certificate_fetch_jobs(fetch_jobs)
 
     def fetched_certs(self) -> Iterable[x509.Certificate]:
-        return self.get_results()
+        # Results are cached as one list per URL; flatten them.
+        for certs in self.get_results():
+            yield from certs
 
     async def _grab_certs(self, url, *, url_origin_type):
         """
